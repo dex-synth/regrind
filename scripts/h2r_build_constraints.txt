@@ -1,0 +1,2 @@
+# flatdict 4.0.1 setup.py imports pkg_resources, removed in setuptools 81.
+setuptools<81

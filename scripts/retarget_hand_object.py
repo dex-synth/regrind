@@ -179,6 +179,7 @@ def main():
     parser.add_argument("--robot", type=str, default="leaphand", choices=("leaphand", "wujihand"))
     parser.add_argument("--object", type=str, default="scissors", choices=("scissors", "screwdriver"))
     parser.add_argument("--num-timesteps", type=int, default=None, help="Only optimize the first K timesteps.")
+    parser.add_argument("--solver", choices=("mosek", "clarabel"), default="mosek", help="Drake QP solver; native default is unchanged.")
     parser.add_argument(
         "--out", type=str, default=None, help="Output .h5 path (default under data/retargeted_traj/...)."
     )
@@ -209,6 +210,8 @@ def main():
         hand_keypoint_weight = {k: (0.1 if k in ("1", "2", "3", "17") else 1.0) for k in mano_joints}
         penetration_tolerance = 0.002
 
+    from pydrake.solvers import ClarabelSolver, MosekSolver
+
     retargeter = HandInteractionMeshOneStageRetargeter(
         robot_model_path=rc.ROBOT_URDF_FILE,
         robot_name=rc.ROBOT_NAME,
@@ -226,6 +229,7 @@ def main():
         visualize=args.visualize,
         debug=False,
         w_nominal_tracking_init=5.0,
+        solver=ClarabelSolver() if args.solver == "clarabel" else MosekSolver(),
     )
 
     q_a_init = np.concatenate([mano_poses[0], np.zeros(robot_dof)])

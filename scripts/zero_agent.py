@@ -18,6 +18,7 @@ parser.add_argument(
 )
 parser.add_argument("--num_envs", type=int, default=None, help="Number of environments to simulate.")
 parser.add_argument("--task", type=str, default=None, help="Name of the task.")
+parser.add_argument("--max_steps", type=int, default=0, help="Stop after this many policy steps; 0 is unbounded.")
 # append AppLauncher cli args
 AppLauncher.add_app_launcher_args(parser)
 # parse the arguments
@@ -53,13 +54,22 @@ def main():
     # reset environment
     env.reset()
     # simulate environment
-    while simulation_app.is_running():
+    steps = 0
+    while simulation_app.is_running() and (args_cli.max_steps <= 0 or steps < args_cli.max_steps):
         # run everything in inference mode
         with torch.inference_mode():
             # compute zero actions
             actions = torch.zeros(env.action_space.shape, device=env.unwrapped.device)
             # apply actions
-            env.step(actions)
+            observations, rewards, terminated, truncated, info = env.step(actions)
+            if not torch.isfinite(rewards).all():
+                raise RuntimeError("Non-finite reward in native zero-action diagnostic")
+            for values in observations.values():
+                if isinstance(values, torch.Tensor) and not torch.isfinite(values).all():
+                    raise RuntimeError("Non-finite observation in native zero-action diagnostic")
+            steps += 1
+
+    print(f"[H2R diagnostic] Completed {steps} native policy steps; no benchmark score was computed.")
 
     # close the simulator
     env.close()
