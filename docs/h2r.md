@@ -52,4 +52,4 @@ export H2R_REGRIND_INPUT="$H2R_PREPARED"
 
 Isaac Sim 在当前组合中完整 shutdown 曾出现退出时崩溃；常驻入口采用原生 fast shutdown，Python 异常在退出前打印并显式保留非零状态，避免被 fast shutdown 掩盖。已写出的检查报告和进程退出状态须分别核对。
 
-目前原生控制器、共同格式转换和两帧配置诊断已有证据；全长共同训练／评估仍须以对应运行记录为准。短训练 checkpoint 不代表论文性能，也不能将原生 2× 任务的 checkpoint 冒充共同 1× 任务训练结果。
+目前已完成共同任务的 401 帧 IK、speed factor 为 1 的全长 loader 核对、固定 100 轮／128 env 开发训练，以及同一 ARCTIC 片段的 400 步独立 MuJoCo 物理评估。物体跟踪失败；短训练仍处于原生重力课程初始阶段，不能代表论文性能。详细指标与产物见 bench 的对应运行记录，也不能将原生 2× 任务的 checkpoint 冒充共同 1× 任务训练结果。
