@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import json
+import os
+import sys
 from pathlib import Path
 import socket
 import subprocess
@@ -22,7 +24,7 @@ AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 if args.socket.exists():
     raise FileExistsError(f"Refusing to replace existing socket/path: {args.socket}")
-app = AppLauncher(args, fast_shutdown=False).app
+app = AppLauncher(args, fast_shutdown=True).app
 
 import gymnasium as gym
 import isaaclab_tasks
@@ -59,6 +61,7 @@ def main():
         with open(path, "rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
     identity = {"checkpoint_sha256": digest(args.checkpoint),
+                "task_reference_sha256": getattr(cfg, "h2r_reference_sha256", None),
                 "demo_sha256": digest(cfg.commands.motion.demo_path),
                 "reference_sha256": digest(cfg.commands.motion.retargeted_traj_path),
                 "method_revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -81,9 +84,11 @@ def main():
                     op = request["op"]
                     start = time.perf_counter()
                     if op == "describe":
-                        response = {**identity, "protocol": "regrind-external-state-v1", "physics_dt": controller.physics_dt,
+                        response = {**identity, "protocol": "h2r-state-control-v2", "physics_dt": controller.physics_dt,
                                     "policy_decimation": controller.decimation, "startup_seed": args.seed,
                                     "reference_policy_frames": int(controller.command.motion.demo_lengths[0]),
+                                    "reference_duration_s": (int(controller.command.motion.demo_lengths[0])-1)
+                                                            * controller.physics_dt * controller.decimation,
                                     "joint_names": {name: list(env.unwrapped.scene[name].joint_names)
                                                     for name in ("robot", "object")}}
                     elif op == "reset":
@@ -110,6 +115,6 @@ try:
     main()
 except BaseException:
     traceback.print_exc()
-    raise
-finally:
-    app.close(wait_for_replicator=False)
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(1)  # Preserve failure status instead of Isaac fast shutdown's exit 0.
+app.close(wait_for_replicator=False)

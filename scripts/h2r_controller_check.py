@@ -3,23 +3,28 @@
 This is a native deployment diagnostic, not a common-task benchmark score.
 """
 import argparse
+import copy
 import json
+import os
+import sys
 from pathlib import Path
 
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--checkpoint", required=True)
+parser.add_argument("--task", default="Regrind-LeapHand-Scissors-Play-v0")
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--trace-output", type=Path)
 parser.add_argument("--steps", type=int, default=16)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
-app = AppLauncher(args, fast_shutdown=False).app
+app = AppLauncher(args, fast_shutdown=True).app
 
 import gymnasium as gym
 import numpy as np
 import torch
+from isaaclab.utils.math import quat_apply
 import isaaclab_tasks
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
@@ -31,8 +36,9 @@ from regrind.modules.actor_critic import CustomActorCritic
 from regrind.deployment.h2r import ExternalStateController, capture_state
 
 
+@torch.inference_mode()
 def main():
-    task = "Regrind-LeapHand-Scissors-Play-v0"
+    task = args.task
     cfg = parse_env_cfg(task, device=args.device, num_envs=1)
     cfg.seed = 7
     cfg.commands.motion.traj_aug_enabled = False
@@ -92,6 +98,36 @@ def main():
             controller.control(trace[-1]["state"], args.steps, -1.)
         except ValueError:
             rejected_clock = True
+        # Re-express the same physical twist at a different COM, as required
+        # when common URDF and private USD inertial origins differ.
+        state = trace[-1]["state"]
+        controller.write_state(state)
+        native_before = capture_state(env)
+        env.action_manager.apply_action()
+        control_before = controller.read_controls()
+        shifted = copy.deepcopy(state)
+        delta = torch.tensor([[.02, -.01, .03]], device=env.device)
+        for name in ("robot", "object"):
+            packet = shifted[name]
+            root = torch.tensor([packet["root_link_pose_com_velocity"]], device=env.device)
+            offset = quat_apply(root[:, 3:7], delta)
+            root[:, 7:10] += torch.cross(root[:, 10:], offset, dim=-1)
+            packet["root_link_pose_com_velocity"] = root[0].tolist()
+            packet["root_com_local_m"] = (np.asarray(packet["root_com_local_m"])+delta[0].cpu().numpy()).tolist()
+        controller.write_state(shifted)
+        native_after = capture_state(env)
+        errors["shifted_com_state"] = max(float(np.max(np.abs(
+            np.asarray(native_after[name]["root_link_pose_com_velocity"])-native_before[name]["root_link_pose_com_velocity"])))
+            for name in ("robot", "object"))
+        env.action_manager.apply_action()
+        control_after = controller.read_controls()
+        def link_moment(control, packet):
+            q = torch.tensor([packet["root_link_pose_com_velocity"][3:7]], device=env.device)
+            com = torch.tensor([packet["root_com_local_m"]], device=env.device)
+            offset = quat_apply(q, com)[0].cpu().numpy()
+            return np.asarray(control["root_torque_world_nm"])+np.cross(offset, control["root_force_world_n"])
+        errors["shifted_com_link_moment"] = float(np.max(np.abs(
+            link_moment(control_before, state["robot"])-link_moment(control_after, shifted["robot"]))))
         passed = max(errors.values()) < 2e-5 and rejected_clock
         result = {"kind": "native_external_controller_parity", "status": "passed" if passed else "failed",
                   "checkpoint": args.checkpoint, "physics_steps": args.steps,
@@ -116,6 +152,6 @@ try:
 except BaseException:
     import traceback
     traceback.print_exc()
-    raise
-finally:
-    app.close(wait_for_replicator=False)
+    sys.stdout.flush(); sys.stderr.flush()
+    os._exit(1)  # Isaac fast shutdown otherwise masks Python failures with exit 0.
+app.close(wait_for_replicator=False)

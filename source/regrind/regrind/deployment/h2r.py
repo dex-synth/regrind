@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 
 import torch
+from isaaclab.utils.math import quat_apply
 
 
 def capture_state(env) -> dict:
@@ -20,6 +21,7 @@ def capture_state(env) -> dict:
             "joint_names": list(asset.joint_names),
             # IsaacLab root_state_w: root LINK pose and root COM world velocity.
             "root_link_pose_com_velocity": asset.data.root_state_w[0].tolist(),
+            "root_com_local_m": asset.data.body_com_pos_b[0, 0].tolist(),
             "joint_pos": asset.data.joint_pos[0].tolist(),
             "joint_vel": asset.data.joint_vel[0].tolist(),
         }
@@ -43,6 +45,7 @@ class ExternalStateController:
         self.tick = None
         self.last_action = None
         self.last_observation = None
+        self.external_com = {}
 
     def _tensor(self, values, length):
         value = torch.as_tensor(values, dtype=torch.float32, device=self.env.device)
@@ -59,8 +62,13 @@ class ExternalStateController:
             if packet["joint_names"] != list(asset.joint_names):
                 raise ValueError(f"{name} joint names/order do not match the method model")
             root = self._tensor(packet["root_link_pose_com_velocity"], 13)
+            com = self._tensor(packet["root_com_local_m"], 3)
             if abs(float(root[0, 3:7].norm()) - 1) > 1e-4:
                 raise ValueError(f"{name} quaternion must be normalized wxyz")
+            # Preserve the physical link twist at the private model's COM.
+            offset = quat_apply(root[:, 3:7], asset.data.body_com_pos_b[:, 0]-com)
+            root[:, 7:10] += torch.cross(root[:, 10:13], offset, dim=-1)
+            self.external_com[name] = com
             parsed[name] = (root, self._tensor(packet["joint_pos"], asset.num_joints),
                             self._tensor(packet["joint_vel"], asset.num_joints))
         for name, (root, pos, vel) in parsed.items():
@@ -88,12 +96,17 @@ class ExternalStateController:
         body_id = self.root_term._wrench_body_ids[0]
         if not robot._use_global_wrench_frame:
             raise RuntimeError("Expected REGRIND's world-frame root wrench")
+        if body_id != 0:
+            raise ValueError("Deployment only supports a wrench on the root body")
+        force = robot._external_force_b[0, body_id]
+        offset = quat_apply(robot.data.root_quat_w, robot.data.body_com_pos_b[:, 0]-self.external_com["robot"])[0]
+        torque = robot._external_torque_b[0, body_id] + torch.cross(offset, force, dim=-1)
         ids = self.finger_term._joint_ids
         return {
             "joint_names": list(self.finger_term._joint_names),
             "position_targets_rad": robot.data.joint_pos_target[0, ids].tolist(),
-            "root_force_world_n": robot._external_force_b[0, body_id].tolist(),
-            "root_torque_world_nm": robot._external_torque_b[0, body_id].tolist(),
+            "root_force_world_n": force.tolist(),
+            "root_torque_world_nm": torque.tolist(),
             "wrench_application_point": "root_body_com",
         }
 

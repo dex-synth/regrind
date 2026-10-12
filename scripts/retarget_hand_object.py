@@ -15,6 +15,7 @@ Examples:
 """
 
 import argparse
+import json
 import os
 from datetime import datetime
 from typing import Literal
@@ -180,6 +181,18 @@ def main():
     parser.add_argument("--object", type=str, default="scissors", choices=("scissors", "screwdriver"))
     parser.add_argument("--num-timesteps", type=int, default=None, help="Only optimize the first K timesteps.")
     parser.add_argument("--solver", choices=("mosek", "clarabel"), default="mosek", help="Drake QP solver; native default is unchanged.")
+    parser.add_argument("--demo", help="Explicit ARCTIC-format demonstration for task adaptation")
+    parser.add_argument("--object-urdf", help="Explicit task object asset")
+    parser.add_argument("--object-scale", type=float, help="Scale for native canonical object keypoints")
+    parser.add_argument("--table-height", type=float, help="Explicit support height for task adaptation")
+    parser.add_argument("--no-table", action="store_true", help="No elevated support in this task")
+    parser.add_argument("--initial-root-offset", nargs=3, type=float, default=(0., 0., 0.),
+                        help="Explicit world-metre offset of the optimization initial guess only; declare as task adaptation")
+    parser.add_argument("--line-search-steps", type=int, default=0,
+                        help="Enable existing backtracking for a declared algorithm variant; native default 0")
+    parser.add_argument("--interpolation-factor", type=int, choices=(1, 4), default=4,
+                        help="Method IK sampling: 30 Hz source times this factor; physical time is unchanged")
+    parser.add_argument("--init-output", help="Export the actual first IK pose for benchmark pregrasp validation")
     parser.add_argument(
         "--out", type=str, default=None, help="Output .h5 path (default under data/retargeted_traj/...)."
     )
@@ -189,6 +202,12 @@ def main():
 
     rc, mano_to_robot = _load_robot_constants_module(args.robot)
     obj_cfg = rc.get_object_config(args.object)
+    for key, value in (("demo_file", args.demo), ("object_urdf_file", args.object_urdf),
+                       ("obj_scale", args.object_scale), ("table_height", args.table_height)):
+        if value is not None:
+            obj_cfg[key] = value
+    if args.no_table:
+        obj_cfg["table_height"] = None
 
     robot_dof = rc.ROBOT_DOF
     mano_joints = rc.MANO_JOINTS
@@ -198,7 +217,7 @@ def main():
         obj_cfg["demo_file"], obj_cfg["demo_data_type"]
     )
     mano_poses, mano_joint_coords, object_poses, object_joints = interpolate_demo(
-        mano_poses, mano_joint_coords, object_poses, object_joints, factor=4
+        mano_poses, mano_joint_coords, object_poses, object_joints, factor=args.interpolation_factor
     )
 
     object_keypoints = load_object_keypoints(obj_cfg["object_keypoints_paths"], scale=obj_cfg["obj_scale"])
@@ -230,9 +249,11 @@ def main():
         debug=False,
         w_nominal_tracking_init=5.0,
         solver=ClarabelSolver() if args.solver == "clarabel" else MosekSolver(),
+        line_search_steps=args.line_search_steps,
     )
 
     q_a_init = np.concatenate([mano_poses[0], np.zeros(robot_dof)])
+    q_a_init[4:7] += np.asarray(args.initial_root_offset)
 
     K = args.num_timesteps
     if K is not None:
@@ -282,6 +303,18 @@ def main():
 
     out_path = args.out or _default_out_path(rc.ROBOT_NAME, args.object, obj_cfg["obj_scale_suffix"])
     save_retargeted_h5(out_path, out_data)
+    with h5py.File(out_path, "a") as f:
+        f.attrs["sample_hz"] = 30 * args.interpolation_factor
+        f.attrs["line_search_steps"] = args.line_search_steps
+        f.attrs["solver"] = args.solver
+        f.attrs["initial_root_offset_m"] = args.initial_root_offset
+    if args.init_output:
+        names = [f"{finger}_{joint}" for finger in ("if", "mf", "rf")
+                 for joint in ("mcp", "rot", "pip", "dip")] + ["th_cmc", "th_axl", "th_mcp", "th_ipl"]
+        with open(args.init_output, "x") as stream:
+            json.dump({"joint_names": names,
+                       "root_pose_wxyz": np.r_[out_data["robot_pos"][0], out_data["robot_quat"][0]].tolist(),
+                       "joint_pos_rad": out_data["robot_joints"][0].tolist()}, stream, indent=2)
 
 
 if __name__ == "__main__":

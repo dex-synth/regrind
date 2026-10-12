@@ -81,6 +81,7 @@ class HandInteractionMeshOneStageRetargeter:
         nominal_tracking_tau: float = 10.0,
         track_nominal_indices: np.ndarray | None = None,
         hand_keypoint_weight: dict[str, float] | None = None,
+        line_search_steps: int = 0,
     ):
         """This kinematic retargeter solves the diffIK problem with hard constraints in SQP style.
         During each SQP iteration, the problem is solved with the following constraints and costs:
@@ -118,6 +119,9 @@ class HandInteractionMeshOneStageRetargeter:
             robot_name
         )
         self.robot_name = robot_name
+        if line_search_steps < 0:
+            raise ValueError("line_search_steps must be nonnegative")
+        self.line_search_steps = line_search_steps
         self.robot_dof = robot_dof
         if demo_joints is None:
             demo_joints = list(default_demo_joints)
@@ -635,6 +639,7 @@ class HandInteractionMeshOneStageRetargeter:
         # Add non-penetration constraints
         Js, phis = self._update_jacobians_and_phis_from_q(q)
         non_penetration_constraints = []
+        constraint_geometry = []
 
         for key, phi in phis.items():
             # Ignore the penetration between the object and the ground
@@ -648,6 +653,8 @@ class HandInteractionMeshOneStageRetargeter:
                 continue
 
             Ja_n = Js[key][self.q_a_indices]
+            constraint_geometry.append((self.inspector.GetName(key[0]), self.inspector.GetName(key[1]),
+                                        float(phi), float(np.linalg.norm(Ja_n))))
             non_penetration_constraints.append(
                 prog.AddLinearConstraint(
                     Ja_n, -phi - self.penetration_tolerance, np.inf, dqa
@@ -717,6 +724,8 @@ class HandInteractionMeshOneStageRetargeter:
             # Your stored bindings:
             for k, b in enumerate(non_penetration_constraints):
                 dump(b, f"non_penetration[{k}]")
+                if not b.evaluator().CheckSatisfied(result.GetSolution(b.variables()), tol):
+                    print(f"  geometry, distance, active Jacobian norm: {constraint_geometry[k]}")
 
             if self.activate_joint_limits:
                 dump(joint_limits_constraints, "joint_limits")
@@ -724,8 +733,8 @@ class HandInteractionMeshOneStageRetargeter:
             dump(step_size_constraint, "step_size")
 
         if not result.is_success():
-            print("Failed to solve the program.")
-            breakpoint()
+            print(f"Optimization configuration at failure: {q.tolist()}")
+            raise RuntimeError(f"Retargeting optimization failed: {result.get_solution_result()}")
 
         dqa_star = result.GetSolution(dqa)
         cost = result.get_optimal_cost()
@@ -736,7 +745,7 @@ class HandInteractionMeshOneStageRetargeter:
         alpha = 1.0
         beta = 0.5
         min_alpha = 1e-3
-        max_iters = 0  # 0 to disable line search
+        max_iters = self.line_search_steps  # Native default remains disabled.
 
         best_alpha = 0.0
         best_penetration = np.inf
@@ -908,7 +917,12 @@ class HandInteractionMeshOneStageRetargeter:
                 max_penetration >= 0 (meters). 0 means within tolerance.
                 worst_pair_ids is a tuple of (id_A, id_B) or None if no penetration.
         """
-        _, phis = self._update_jacobians_and_phis_from_q(q)
+        # Backtracking only needs distances. Avoid constructing thousands of
+        # contact Jacobians that are discarded here; preserve the exact query.
+        self._validate_positions(q)
+        self.plant.SetPositions(self.plant_context, q)
+        sdps = self.query_object.ComputeSignedDistancePairwiseClosestPoints(self.collision_detection_threshold)
+        phis = {(sdp.id_A, sdp.id_B): sdp.distance for sdp in sdps}
         max_penetration = 0.0
         worst_pair = None
         for key, phi in phis.items():
