@@ -50,6 +50,25 @@ export H2R_REGRIND_INPUT="$H2R_PREPARED"
 
 `scripts/h2r_controller_check.py` 核对 16 步原生控制及不同 COM 表示下的状态／力矩等价；`--task` 可选择对应部署配置。Startup seed 也是部署身份的一部分，不能仅记录 episode reset seed。
 
+## 原生策略的 Viser 回放
+
+`scripts/h2r_record_native_play.py` 加载指定 checkpoint，复用原生推理策略、归一化、动作 wrapper 和 `env.step`。单环境从固定起点执行，以原生 120 Hz 保存真实 link 位姿，在首次终止或源片段末尾停止；记录在自动 reset 前取得，不拼接多次 episode。沿用 H2R Play 的完整重力、关闭 RSI／轨迹增强，保留其余原生部署设置。它是方法环境诊断，不生成共同 benchmark 分数。
+
+在上文 `REGRIND_ROOT`、`REGRIND_DATA_DIR`、`H2R_REGRIND_INPUT` 配置下执行：
+
+```bash
+/opt/h2r/regrind/bin/python scripts/h2r_record_native_play.py \
+  --checkpoint "$H2R_CHECKPOINT" --output "$H2R_NATIVE_PLAY" \
+  --seed 0 --headless --device cuda:0
+"$H2R_VISER_PYTHON" scripts/h2r_view_native_play.py \
+  --recording "$H2R_NATIVE_PLAY" --bundle "$H2R_REFERENCE" \
+  --host 127.0.0.1 --port 8086
+```
+
+采集目录必须是新目录，保存 `recording.json`、`trajectory.npz`、`meshes.npz`，含 checkpoint／输入 hash、实际终止、时钟与原生 USD 视觉网格。回放解释器只需 `numpy` 和 `viser`（已验证 Viser 1.1.1），无须 IsaacLab；也不导入其他方法的模块。`--bundle` 可省略，提供时校验源示范 hash，并可叠加最近 30 Hz 源帧的人手。页面支持播放、逐帧、速度、循环和相机复位。底部剪刀蓝色、顶部橙色仅为显示配色。
+
+回放直接使用已记录的原生物理 link 位姿和对应 USD 几何，不重新求解 IK、不逐帧写入物体状态来生成执行结果。检查 HTTP／WebSocket 与帧位姿一致性不等于检查过浏览器截图，应分别报告。
+
 Isaac Sim 在当前组合中完整 shutdown 曾出现退出时崩溃；常驻入口采用原生 fast shutdown，Python 异常在退出前打印并显式保留非零状态，避免被 fast shutdown 掩盖。已写出的检查报告和进程退出状态须分别核对。
 
 目前已完成共同任务的 401 帧 IK、speed factor 为 1 的全长 loader 核对、固定 100 轮／128 env 开发训练，以及同一 ARCTIC 片段的 400 步独立 MuJoCo 物理评估。物体跟踪失败；短训练仍处于原生重力课程初始阶段，不能代表论文性能。详细指标与产物见 bench 的对应运行记录，也不能将原生 2× 任务的 checkpoint 冒充共同 1× 任务训练结果。
